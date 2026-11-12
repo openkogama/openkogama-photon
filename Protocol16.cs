@@ -77,8 +77,17 @@ public static class Protocol16
 
     ref struct Reader(byte[] data, int offset)
     {
+        const int MaxDepth = 64;
         readonly byte[] _data = data;
         int _offset = offset;
+        int _depth;
+
+        int Count(int length, int size)
+        {
+            if (length < 0 || (long)length * size > _data.Length - _offset)
+                throw new InvalidDataException("protocol16: a length points past the end of the message");
+            return length;
+        }
 
         public byte ReadByte() => _data[_offset++];
 
@@ -121,7 +130,7 @@ public static class Protocol16
 
         string ReadString()
         {
-            int length = ReadShort();
+            int length = Count(ReadShort(), 1);
             string value = Encoding.UTF8.GetString(_data, _offset, length);
             _offset += length;
             return value;
@@ -129,7 +138,7 @@ public static class Protocol16
 
         byte[] ReadByteArray()
         {
-            int length = ReadInt();
+            int length = Count(ReadInt(), 1);
             byte[] value = _data[_offset..(_offset + length)];
             _offset += length;
             return value;
@@ -137,7 +146,7 @@ public static class Protocol16
 
         public Dictionary<byte, object?> ReadParameterTable()
         {
-            int count = ReadShort();
+            int count = Count(ReadShort(), 2);
             var table = new Dictionary<byte, object?>(count);
             for (int i = 0; i < count; i++)
             {
@@ -149,7 +158,20 @@ public static class Protocol16
 
         public object? ReadValue() => ReadValue((GpType)ReadByte());
 
-        object? ReadValue(GpType type) => type switch
+        object? ReadValue(GpType type)
+        {
+            if (++_depth > MaxDepth) throw new InvalidDataException("protocol16: values nested too deep");
+            try
+            {
+                return ReadPlain(type);
+            }
+            finally
+            {
+                _depth--;
+            }
+        }
+
+        object? ReadPlain(GpType type) => type switch
         {
             GpType.Null => null,
             GpType.Byte => ReadByte(),
@@ -181,7 +203,10 @@ public static class Protocol16
             if (dictionary.ValueType == GpType.Dictionary)
                 throw new NotSupportedException("protocol16: nested dictionary headers are not handled");
 
-            int count = ReadShort();
+            if (dictionary.KeyType == GpType.Null)
+                throw new NotSupportedException("protocol16: a dictionary cannot be keyed by null");
+
+            int count = Count(ReadShort(), 1);
             for (int i = 0; i < count; i++)
             {
                 object? key = dictionary.KeyType == GpType.Unknown ? ReadValue() : ReadValue(dictionary.KeyType);
@@ -194,7 +219,7 @@ public static class Protocol16
 
         Dictionary<object, object?> ReadHashtable()
         {
-            int count = ReadShort();
+            int count = Count(ReadShort(), 2);
             var table = new Dictionary<object, object?>(count);
             for (int i = 0; i < count; i++)
             {
@@ -207,7 +232,7 @@ public static class Protocol16
 
         object?[] ReadObjectArray()
         {
-            int length = ReadShort();
+            int length = Count(ReadShort(), 1);
             var array = new object?[length];
             for (int i = 0; i < length; i++) array[i] = ReadValue();
             return array;
@@ -215,7 +240,7 @@ public static class Protocol16
 
         string[] ReadStringArray()
         {
-            int length = ReadShort();
+            int length = Count(ReadShort(), 2);
             var array = new string[length];
             for (int i = 0; i < length; i++) array[i] = ReadString();
             return array;
@@ -223,7 +248,7 @@ public static class Protocol16
 
         int[] ReadIntegerArray()
         {
-            int length = ReadInt();
+            int length = Count(ReadInt(), 4);
             var array = new int[length];
             for (int i = 0; i < length; i++) array[i] = ReadInt();
             return array;
@@ -234,6 +259,8 @@ public static class Protocol16
         {
             int length = ReadShort();
             var type = (GpType)ReadByte();
+            if (type == GpType.Null) throw new NotSupportedException("protocol16: an array of nulls is not handled");
+            Count(length, type switch { GpType.Integer or GpType.Float or GpType.ByteArray => 4, GpType.Short or GpType.String => 2, _ => 1 });
 
             switch (type)
             {

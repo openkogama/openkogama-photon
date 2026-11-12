@@ -10,6 +10,9 @@ public sealed class PhotonPeer
     const int ReliableWindow = 128;
     const int MaxMessageSize = 16 * 1024 * 1024;
     const int MaxFragmentGroups = 4;
+    const long MaxFragmentBytes = 64 * 1024 * 1024;
+    const int MaxPending = 4096;
+    static long _fragmentBytes;
 
     sealed class Channel
     {
@@ -33,6 +36,7 @@ public sealed class PhotonPeer
     readonly Dictionary<long, Unacked> _unacked = [];
     readonly Dictionary<int, byte[]> _fragments = [];
     readonly Dictionary<int, int> _fragmentsLeft = [];
+    int _pending;
     readonly List<byte[]> _outgoing = [];
     readonly Queue<(long Key, byte[] Command)> _waiting = [];
     readonly object _sync = new();
@@ -209,6 +213,20 @@ public sealed class PhotonPeer
         }
     }
 
+    internal bool Flooded { get; private set; }
+
+    internal void Release()
+    {
+        lock (_sync)
+        {
+            foreach (byte[] buffer in _fragments.Values) Interlocked.Add(ref _fragmentBytes, -buffer.Length);
+            _fragments.Clear();
+            _fragmentsLeft.Clear();
+            foreach (Channel channel in _channels.Values) channel.Pending.Clear();
+            _pending = 0;
+        }
+    }
+
     internal List<byte[]> Receive(EnetCommand command)
     {
         List<byte[]> ready = [];
@@ -229,11 +247,18 @@ public sealed class PhotonPeer
 
             // already handled, the client just did not get our ack in time
             if (command.SequenceNumber <= state.IncomingReliable) return ready;
+            if (_pending >= MaxPending)
+            {
+                Flooded = true;
+                return ready;
+            }
             if (!state.Pending.TryAdd(command.SequenceNumber, command)) return ready;
+            _pending++;
 
             while (state.Pending.Remove(state.IncomingReliable + 1, out EnetCommand? next))
             {
                 state.IncomingReliable++;
+                _pending--;
 
                 if (next.Type != CommandType.SendFragment)
                 {
@@ -258,6 +283,12 @@ public sealed class PhotonPeer
         if (!_fragments.TryGetValue(command.StartSequenceNumber, out byte[]? buffer))
         {
             if (_fragments.Count >= MaxFragmentGroups) return null;
+            if (Interlocked.Add(ref _fragmentBytes, command.TotalLength) > MaxFragmentBytes)
+            {
+                Interlocked.Add(ref _fragmentBytes, -command.TotalLength);
+                _server.Log?.Invoke($"{this}: no room for a {command.TotalLength} byte message right now");
+                return null;
+            }
 
             buffer = new byte[command.TotalLength];
             _fragments[command.StartSequenceNumber] = buffer;
@@ -272,6 +303,7 @@ public sealed class PhotonPeer
 
         _fragments.Remove(command.StartSequenceNumber);
         _fragmentsLeft.Remove(command.StartSequenceNumber);
+        Interlocked.Add(ref _fragmentBytes, -buffer.Length);
         return buffer;
     }
 

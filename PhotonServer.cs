@@ -165,6 +165,12 @@ public sealed class PhotonServer : IDisposable
                 case CommandType.SendUnreliable:
                 case CommandType.SendFragment:
                     foreach (byte[] payload in peer.Receive(command)) Message(peer, payload);
+                    if (peer.Flooded)
+                    {
+                        Log?.Invoke($"{peer}: too many commands out of order");
+                        Remove(peer, DisconnectReason.ClientLeft);
+                        peer = null;
+                    }
                     break;
             }
         }
@@ -506,6 +512,7 @@ public sealed class PhotonServer : IDisposable
 
         Log?.Invoke($"{peer}: {reason}");
         peer.Connected = false;
+        peer.Release();
         Disconnected?.Invoke(peer, reason);
     }
 
