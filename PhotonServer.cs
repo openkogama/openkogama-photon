@@ -121,7 +121,8 @@ public sealed class PhotonServer : IDisposable
         EnetPacket? packet = EnetPacket.Parse(data);
         if (packet is null) return;
 
-        _peers.TryGetValue(from, out PhotonPeer? peer);
+        if (!_peers.TryGetValue(from, out PhotonPeer? peer) && !packet.Commands.Any(c => c.Type == CommandType.Connect))
+            peer = Rebind(from, packet);
 
         if (peer is not null && packet.Challenge != peer.Challenge)
         {
@@ -153,7 +154,7 @@ public sealed class PhotonServer : IDisposable
             switch (command.Type)
             {
                 case CommandType.Acknowledge:
-                    peer.OnAcknowledge(command.Channel, command.AckedSequenceNumber);
+                    peer.OnAcknowledge(command.Channel, command.AckedSequenceNumber, command.AckedSentTime);
                     break;
 
                 case CommandType.Disconnect:
@@ -496,6 +497,17 @@ public sealed class PhotonServer : IDisposable
                 Log?.Invoke($"{peer}: unhandled websocket message type {messageType}");
                 break;
         }
+    }
+
+    PhotonPeer? Rebind(IPEndPoint from, EnetPacket packet)
+    {
+        PhotonPeer? moved = _peers.Values.FirstOrDefault(peer => peer.Id == packet.PeerId && peer.Challenge == packet.Challenge
+            && peer.Transport == PhotonTransport.Udp && peer.EndPoint.Address.Equals(from.Address));
+        if (moved is null || !_peers.TryRemove(moved.EndPoint, out _)) return null;
+        Log?.Invoke($"peer {moved.Id}: port changed from {moved.EndPoint.Port} to {from.Port}, keeping the connection");
+        moved.EndPoint = from;
+        _peers[from] = moved;
+        return moved;
     }
 
     PhotonPeer Add(IPEndPoint from, int challenge)

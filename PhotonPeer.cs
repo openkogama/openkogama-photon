@@ -13,6 +13,7 @@ public sealed class PhotonPeer
     const long MaxFragmentBytes = 64 * 1024 * 1024;
     const int MaxPending = 4096;
     static long _fragmentBytes;
+    const int MaxRoundTripMs = 5000;
 
     sealed class Channel
     {
@@ -49,7 +50,7 @@ public sealed class PhotonPeer
         Challenge = challenge;
     }
 
-    public IPEndPoint EndPoint { get; }
+    public IPEndPoint EndPoint { get; internal set; }
     public short Id { get; }
     public int Challenge { get; }
     public object? Tag { get; set; }
@@ -62,6 +63,8 @@ public sealed class PhotonPeer
     public PhotonTransport Transport { get; internal set; }
     public bool IsWebSocket => Transport == PhotonTransport.WebSocket;
     public int ServerTime => _server.Now;
+    public int? RoundTripTime { get; private set; }
+    public int RoundTripVariance { get; private set; }
     internal byte[]? VerifyCommand;
 
     public IMessageTranslator? Translator { get; set; }
@@ -199,10 +202,11 @@ public sealed class PhotonPeer
             SendMessage(EnetProtocol.MsgInitResponse, [], 0, true);
     }
 
-    internal void OnAcknowledge(byte channel, int sequenceNumber)
+    internal void OnAcknowledge(byte channel, int sequenceNumber, int sentTime)
     {
         lock (_sync)
         {
+            Measure(_server.Now - sentTime);
             _unacked.Remove(Key(channel, sequenceNumber));
             while (_waiting.Count > 0 && _unacked.Count < ReliableWindow)
             {
@@ -225,6 +229,19 @@ public sealed class PhotonPeer
             foreach (Channel channel in _channels.Values) channel.Pending.Clear();
             _pending = 0;
         }
+    }
+
+    void Measure(int sample)
+    {
+        if (sample < 0 || sample > MaxRoundTripMs) return;
+        if (RoundTripTime is not int average)
+        {
+            RoundTripTime = sample;
+            RoundTripVariance = sample / 2;
+            return;
+        }
+        RoundTripVariance += (Math.Abs(sample - average) - RoundTripVariance) / 4;
+        RoundTripTime = average + (sample - average) / 8;
     }
 
     internal List<byte[]> Receive(EnetCommand command)
