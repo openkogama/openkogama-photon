@@ -57,6 +57,7 @@ public sealed class PhotonPeer
     public bool Connected { get; internal set; }
 
     internal int LastSeen;
+    internal int Since;
     internal Action<byte[]>? Sender;
     internal Action? Closer;
 

@@ -15,10 +15,15 @@ public sealed class PhotonServer : IDisposable
 {
     const int TickIntervalMs = 50;
     const int TimeoutMs = 30000;
+    const int HandshakeMs = 5000;
+    const int RebindQuietMs = 2000;
+    const int TriesPerSecond = 10;
     static readonly byte[] Probe = "OKUDP?"u8.ToArray();
 
     readonly UdpClient? _socket;
     readonly ConcurrentDictionary<IPEndPoint, PhotonPeer> _peers = [];
+    readonly ConcurrentDictionary<IPAddress, int> _tries = [];
+    int _triesSince;
     readonly Stopwatch _clock = Stopwatch.StartNew();
     int _nextPeerId;
 
@@ -98,10 +103,15 @@ public sealed class PhotonServer : IDisposable
                 await Task.Delay(TickIntervalMs, token);
 
                 int now = Now;
+                if (now - _triesSince >= 1000)
+                {
+                    _tries.Clear();
+                    _triesSince = now;
+                }
 
                 foreach (PhotonPeer peer in _peers.Values)
                 {
-                    if (now - peer.LastSeen > TimeoutMs)
+                    if (now - peer.LastSeen > TimeoutMs || peer.Transport == PhotonTransport.Udp && !peer.Connected && now - peer.Since > HandshakeMs)
                     {
                         Remove(peer, DisconnectReason.Timeout);
                         continue;
@@ -139,6 +149,7 @@ public sealed class PhotonServer : IDisposable
 
             if (command.Type == CommandType.Connect)
             {
+                if (peer is null && !Allow(from.Address)) return;
                 peer ??= Add(from, packet.Challenge);
                 peer.LastSeen = Now;
                 peer.Acknowledge(command, packet.SentTime);
@@ -499,10 +510,14 @@ public sealed class PhotonServer : IDisposable
         }
     }
 
+    bool Allow(IPAddress address) => _tries.AddOrUpdate(address, 1, (_, tries) => tries + 1) <= TriesPerSecond;
+
     PhotonPeer? Rebind(IPEndPoint from, EnetPacket packet)
     {
+        if (!Allow(from.Address)) return null;
+        int now = Now;
         PhotonPeer? moved = _peers.Values.FirstOrDefault(peer => peer.Id == packet.PeerId && peer.Challenge == packet.Challenge
-            && peer.Transport == PhotonTransport.Udp && peer.EndPoint.Address.Equals(from.Address));
+            && peer.Transport == PhotonTransport.Udp && peer.EndPoint.Address.Equals(from.Address) && now - peer.LastSeen >= RebindQuietMs);
         if (moved is null || !_peers.TryRemove(moved.EndPoint, out _)) return null;
         Log?.Invoke($"peer {moved.Id}: port changed from {moved.EndPoint.Port} to {from.Port}, keeping the connection");
         moved.EndPoint = from;
@@ -512,7 +527,7 @@ public sealed class PhotonServer : IDisposable
 
     PhotonPeer Add(IPEndPoint from, int challenge)
     {
-        var peer = new PhotonPeer(this, from, (short)Interlocked.Increment(ref _nextPeerId), challenge) { LastSeen = Now };
+        var peer = new PhotonPeer(this, from, (short)Interlocked.Increment(ref _nextPeerId), challenge) { LastSeen = Now, Since = Now };
         _peers[from] = peer;
         Log?.Invoke($"{peer}: connect");
         return peer;
